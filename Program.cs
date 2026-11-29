@@ -1,13 +1,12 @@
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
 using System.Globalization;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json.Serialization;
 using System.Windows.Forms;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.Formats.Png;
-using SixLabors.ImageSharp.PixelFormats;
-using SixLabors.ImageSharp.Processing;
 
 namespace KontaktArtManager;
 
@@ -102,9 +101,9 @@ public sealed class MainForm : Form
     private readonly Button _finaliseBtn = new() { Text = "Finalise", Width = 85 };
     private readonly Button _revertBtn = new() { Text = "Revert to Original", Width = 125 };
 
-    private readonly Button _saveThumbBtn = new() { Text = "Save Thumbnail Only", Width = 145, Height = 32, BackColor = System.Drawing.Color.SteelBlue, ForeColor = System.Drawing.Color.White, FlatStyle = FlatStyle.Flat };
-    private readonly Button _saveBannerBtn = new() { Text = "Save Banner Only", Width = 135, Height = 32, BackColor = System.Drawing.Color.SeaGreen, ForeColor = System.Drawing.Color.White, FlatStyle = FlatStyle.Flat };
-    private readonly Button _saveBothBtn = new() { Text = "Save Both to Library", Width = 145, Height = 32, BackColor = System.Drawing.Color.Firebrick, ForeColor = System.Drawing.Color.White, FlatStyle = FlatStyle.Flat };
+    private readonly Button _saveThumbBtn = new() { Text = "Save Thumbnail Only", Width = 145, Height = 32, BackColor = Color.SteelBlue, ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
+    private readonly Button _saveBannerBtn = new() { Text = "Save Banner Only", Width = 135, Height = 32, BackColor = Color.SeaGreen, ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
+    private readonly Button _saveBothBtn = new() { Text = "Save Both to Library", Width = 145, Height = 32, BackColor = Color.Firebrick, ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
 
     private readonly Button _batchExistingBtn = new() { Text = "Batch: Use Existing Art", Width = 155 };
     private readonly Button _batchStagedBtn = new() { Text = "Batch: Apply Staged Art", Width = 155 };
@@ -127,8 +126,8 @@ public sealed class MainForm : Form
     private List<WebImageResult> _searchResults = [];
     private int _searchIndex = -1;
     private string? _currentSourceUrlOrPath;
-    private SixLabors.ImageSharp.Image<Rgba32>? _sourceImage;
-    private SixLabors.ImageSharp.Image<Rgba32>? _finalisedImage;
+    private Bitmap? _sourceImage;
+    private Bitmap? _finalisedImage;
     private bool _isFinalised;
     private bool _darkMode;
     private readonly List<AlteredLogEntry> _alteredLog = [];
@@ -315,7 +314,6 @@ public sealed class MainForm : Form
     private void ScanLibraries(string rootPath)
     {
         _allLibraries.Clear();
-        var niImageRoot = NiResourcesRoot;
 
         try
         {
@@ -338,7 +336,7 @@ public sealed class MainForm : Form
 
                 var parentDir = Directory.GetParent(dir)?.FullName ?? rootPath;
                 var vendorFolder = Path.GetFileName(parentDir);
-                var niTargetDir = Path.Combine(niImageRoot, folderName);
+                var niTargetDir = Path.Combine(NiResourcesRoot, folderName);
                 bool hasNi = Directory.Exists(niTargetDir)
                     && File.Exists(Path.Combine(niTargetDir, "MST_artwork.png"));
 
@@ -428,15 +426,17 @@ public sealed class MainForm : Form
     {
         try
         {
-            var loaded = SixLabors.ImageSharp.Image.Load<Rgba32>(path);
+            using var stream = File.OpenRead(path);
+            using var raw = Image.FromStream(stream);
+            var copy = new Bitmap(raw);
             _sourceImage?.Dispose();
-            _sourceImage = loaded;
+            _sourceImage = copy;
             _currentSourceUrlOrPath = path;
             _isFinalised = false;
             _finalisedImage?.Dispose();
             _finalisedImage = null;
             RefreshPreview();
-            SetStatus($"Loaded image: {Path.GetFileName(path)} ({loaded.Width}x{loaded.Height})");
+            SetStatus($"Loaded image: {Path.GetFileName(path)} ({copy.Width}x{copy.Height})");
         }
         catch (Exception ex)
         {
@@ -543,7 +543,8 @@ public sealed class MainForm : Form
         {
             var bytes = await _http.GetByteArrayAsync(item.ImageUrl);
             using var ms = new MemoryStream(bytes);
-            var img = SixLabors.ImageSharp.Image.Load<Rgba32>(ms);
+            using var raw = Image.FromStream(ms);
+            var img = new Bitmap(raw);
             _sourceImage?.Dispose();
             _sourceImage = img;
             _currentSourceUrlOrPath = item.ImageUrl;
@@ -592,61 +593,46 @@ public sealed class MainForm : Form
         SetStatus("Reverted to original image.");
     }
 
-    private static SixLabors.ImageSharp.Image<Rgba32> BuildProcessedImage(
-        SixLabors.ImageSharp.Image<Rgba32> source,
+    private static Bitmap BuildProcessedImage(
+        Bitmap source,
         int targetW,
         int targetH,
         bool hiResScale,
         string overlayText,
         float fontSizePt)
     {
-        var clone = source.Clone(ctx =>
+        var dest = new Bitmap(targetW, targetH, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(dest))
         {
-            var sampler = hiResScale ? KnownResamplers.Lanczos3 : KnownResamplers.Bicubic;
-            ctx.Resize(new ResizeOptions
-            {
-                Size = new SixLabors.ImageSharp.Size(targetW, targetH),
-                Mode = ResizeMode.Crop,
-                Sampler = sampler
-            });
-            if (hiResScale)
-            {
-                ctx.GaussianSharpen(0.8f);
-            }
-        });
+            g.InterpolationMode = hiResScale ? InterpolationMode.HighQualityBicubic : InterpolationMode.Bilinear;
+            g.SmoothingMode = SmoothingMode.HighQuality;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
-        if (!string.IsNullOrWhiteSpace(overlayText))
-        {
-            using var gdiBitmap = new Bitmap(targetW, targetH);
-            using (var ms = new MemoryStream())
-            {
-                clone.Save(ms, new PngEncoder());
-                ms.Position = 0;
-                using var tempBmp = new Bitmap(ms);
-                using var g = Graphics.FromImage(gdiBitmap);
-                g.DrawImage(tempBmp, 0, 0, targetW, targetH);
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            float scale = Math.Max((float)targetW / source.Width, (float)targetH / source.Height);
+            float drawW = source.Width * scale;
+            float drawH = source.Height * scale;
+            float drawX = (targetW - drawW) / 2f;
+            float drawY = (targetH - drawH) / 2f;
 
+            g.DrawImage(source, drawX, drawY, drawW, drawH);
+
+            if (!string.IsNullOrWhiteSpace(overlayText))
+            {
                 using var font = new Font("Segoe UI", fontSizePt, FontStyle.Bold, GraphicsUnit.Point);
                 var textSize = g.MeasureString(overlayText, font);
                 float x = Math.Max(16f, (targetW - textSize.Width) / 2f);
                 float y = Math.Max(12f, targetH - textSize.Height - 20f);
 
-                using var shadowBrush = new SolidBrush(System.Drawing.Color.FromArgb(190, 0, 0, 0));
+                using var shadowBrush = new SolidBrush(Color.FromArgb(190, 0, 0, 0));
                 g.DrawString(overlayText, font, shadowBrush, x + 2f, y + 2f);
 
-                using var textBrush = new SolidBrush(System.Drawing.Color.White);
+                using var textBrush = new SolidBrush(Color.White);
                 g.DrawString(overlayText, font, textBrush, x, y);
             }
-
-            using var outMs = new MemoryStream();
-            gdiBitmap.Save(outMs, System.Drawing.Imaging.ImageFormat.Png);
-            outMs.Position = 0;
-            clone.Dispose();
-            return SixLabors.ImageSharp.Image.Load<Rgba32>(outMs);
         }
 
-        return clone;
+        return dest;
     }
 
     private void RefreshPreview()
@@ -658,7 +644,7 @@ public sealed class MainForm : Form
             return;
         }
 
-        using var preview = BuildProcessedImage(
+        var preview = BuildProcessedImage(
             active,
             TileWidth,
             TileHeight,
@@ -666,11 +652,8 @@ public sealed class MainForm : Form
             _isFinalised ? string.Empty : _overlayTextBox.Text,
             (float)_fontSizeBox.Value);
 
-        using var ms = new MemoryStream();
-        preview.Save(ms, new PngEncoder());
-        ms.Position = 0;
         var old = _previewBox.Image;
-        _previewBox.Image = System.Drawing.Image.FromStream(ms);
+        _previewBox.Image = preview;
         old?.Dispose();
     }
 
@@ -699,7 +682,7 @@ public sealed class MainForm : Form
         SaveLibraryArtwork(lib, baseImg, saveThumb, saveBanner);
     }
 
-    private void SaveLibraryArtwork(LibraryEntry lib, SixLabors.ImageSharp.Image<Rgba32> baseImg, bool saveThumb, bool saveBanner)
+    private void SaveLibraryArtwork(LibraryEntry lib, Bitmap baseImg, bool saveThumb, bool saveBanner)
     {
         var targetDir = Path.Combine(NiResourcesRoot, lib.Name);
         Directory.CreateDirectory(targetDir);
@@ -736,7 +719,7 @@ public sealed class MainForm : Form
         foreach (var (fileName, w, h) in filesToWrite)
         {
             using var outImg = BuildProcessedImage(baseImg, w, h, _hiResScaleCheck.Checked, string.Empty, 34f);
-            outImg.SaveAsPng(Path.Combine(targetDir, fileName));
+            outImg.Save(Path.Combine(targetDir, fileName), ImageFormat.Png);
         }
 
         _alteredLog.Add(new AlteredLogEntry(DateTime.Now, lib.Name, "Save", string.Join(", ", filesToWrite.Select(f => f.FileName))));
@@ -754,7 +737,9 @@ public sealed class MainForm : Form
 
         foreach (var lib in ticked)
         {
-            using var img = SixLabors.ImageSharp.Image.Load<Rgba32>(lib.LocalImagePath!);
+            using var stream = File.OpenRead(lib.LocalImagePath!);
+            using var raw = Image.FromStream(stream);
+            using var img = new Bitmap(raw);
             SaveLibraryArtwork(lib, img, saveThumb: true, saveBanner: true);
         }
 
@@ -883,9 +868,9 @@ public sealed class MainForm : Form
 
     private void ApplyTheme()
     {
-        var back = _darkMode ? System.Drawing.Color.FromArgb(30, 32, 36) : System.Drawing.SystemColors.Control;
-        var fore = _darkMode ? System.Drawing.Color.Gainsboro : System.Drawing.SystemColors.ControlText;
-        var gridBack = _darkMode ? System.Drawing.Color.FromArgb(42, 45, 50) : System.Drawing.SystemColors.Window;
+        var back = _darkMode ? Color.FromArgb(30, 32, 36) : SystemColors.Control;
+        var fore = _darkMode ? Color.Gainsboro : SystemColors.ControlText;
+        var gridBack = _darkMode ? Color.FromArgb(42, 45, 50) : SystemColors.Window;
 
         BackColor = back;
         ForeColor = fore;
